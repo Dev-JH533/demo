@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(javap *)",
+      "Bash(unzip -l *)",
+      "mcp__claude_ai_Notion__notion-fetch"
+    ]
+  }
+}

@@ -54,3 +54,6 @@ li .delete:hover { background: #fdecec; }
 .remaining { margin: 0; color: #5f6670; font-size: 14px; text-align: right; }
 .copy { background: #eef1f6; color: #3b4252; padding: 6px 12px; font-size: 14px; }
 .copy:hover { background: #e1e6ee; }
+.actions { display: flex; gap: 6px; }
+.copy:disabled { cursor: default; opacity: .5; }
+.copy:disabled:hover { background: #eef1f6; }

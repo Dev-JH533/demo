@@ -1,23 +1,46 @@
-// Verifies the "clear completed" button + secondary-button CSS through headless Chrome (CDP).
-// Usage: node verify.mjs <chrome.exe> <index.html> <outDir>
+// Drives the todo app in headless Chrome over the DevTools Protocol (CDP).
+// The scenario below verifies the "clear completed" button and the secondary-button CSS.
+// Usage: node drive-example.mjs <chrome.exe> <index.html> <outDir>
 import { spawn } from 'node:child_process';
-import { writeFileSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 
 const [chromePath, htmlPath, outDir] = process.argv.slice(2);
 mkdirSync(outDir, { recursive: true });
 const profile = mkdtempSync(join(outDir, 'profile-'));
-const port = 9334;
 const url = pathToFileURL(htmlPath).href;
-const chrome = spawn(chromePath, ['--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
-  '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+const TIMEOUT = 10000;
+
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const base = `http://127.0.0.1:${port}`;
+// Rejects if `p` does not settle within `ms`, so no wait can hang the run.
+function withTimeout(p, ms, what) {
+  let timer;
+  const t = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`timeout after ${ms}ms: ${what}`)), ms); });
+  return Promise.race([p, t]).finally(() => clearTimeout(timer));
+}
+// Polls `fn` until it returns a truthy value; throws after `ms`.
+async function waitFor(fn, what, ms = TIMEOUT) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    try { const v = await fn(); if (v) return v; } catch { /* not ready yet */ }
+    await sleep(200);
+  }
+  throw new Error(`timeout after ${ms}ms: ${what}`);
+}
+
+// Port 0 lets Chrome pick a free port and write it to <profile>/DevToolsActivePort,
+// so a leftover Chrome from an earlier run can never be attached to by mistake.
+const chrome = spawn(chromePath, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+  '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+chrome.on('error', e => console.error(`chrome failed to start: ${e.message}`));
 
 async function connect(wsUrl) {
   const ws = new WebSocket(wsUrl);
-  await new Promise(r => ws.addEventListener('open', r, { once: true }));
+  await withTimeout(new Promise((res, rej) => {
+    ws.addEventListener('open', res, { once: true });
+    ws.addEventListener('error', () => rej(new Error('websocket error')), { once: true });
+  }), TIMEOUT, 'websocket open');
   let id = 1, loaded = null; const pending = new Map(); const errors = [];
   ws.addEventListener('message', ev => {
     const m = JSON.parse(ev.data);
@@ -26,12 +49,18 @@ async function connect(wsUrl) {
     if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') errors.push(m.params.args.map(a => a.value ?? a.description).join(' '));
     if (m.method === 'Page.loadEventFired' && loaded) { loaded(); loaded = null; }
   });
-  const send = (method, params = {}) => new Promise((res, rej) => {
+  ws.addEventListener('close', () => { for (const cb of pending.values()) cb({ error: { message: 'websocket closed' } }); pending.clear(); });
+  const send = (method, params = {}) => withTimeout(new Promise((res, rej) => {
     const i = id++; pending.set(i, m => m.error ? rej(new Error(`${method}: ${m.error.message}`)) : res(m.result));
     ws.send(JSON.stringify({ id: i, method, params }));
-  });
-  const ev = async e => (await send('Runtime.evaluate', { expression: e, returnByValue: true, awaitPromise: true, userGesture: true })).result.value;
-  const load = async fn => { const p = new Promise(r => { loaded = r; }); await fn(); await p; await sleep(100); };
+  }), TIMEOUT, method);
+  // Throws when the page-side expression throws, so a broken step fails loudly instead of yielding undefined.
+  const ev = async e => {
+    const r = await send('Runtime.evaluate', { expression: e, returnByValue: true, awaitPromise: true, userGesture: true });
+    if (r.exceptionDetails) throw new Error(`evaluate failed: ${r.exceptionDetails.exception?.description || r.exceptionDetails.text}\n  in: ${e.slice(0, 120)}`);
+    return r.result.value;
+  };
+  const load = async fn => { const p = new Promise(r => { loaded = r; }); await fn(); await withTimeout(p, TIMEOUT, 'page load'); await sleep(100); };
   const center = async sel => ev(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
   const mouse = (type, { x, y }, clickCount = 1) => send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount });
   const away = () => mouse('mouseMoved', { x: 3, y: 3 });
@@ -47,13 +76,16 @@ async function connect(wsUrl) {
   return { ws, send, ev, load, click, mouse, away, key, add, shot, state, errors, center };
 }
 
-let target;
-for (let i = 0; i < 50 && !target; i++) { try { target = (await (await fetch(`${base}/json/list`)).json()).find(t => t.type === 'page'); } catch { await sleep(200); } }
-const A = await connect(target.webSocketDebuggerUrl);
 const log = (n, label, v) => console.log(`${n}. ${label}\n   ${typeof v === 'string' ? v : JSON.stringify(v)}`);
 const css = (p, sel, prop) => p.ev(`getComputedStyle(document.querySelector('${sel}')).${prop}`);
+let A, B;
 
 try {
+  const port = await waitFor(() => readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0].trim(), 'DevToolsActivePort');
+  const base = `http://127.0.0.1:${port}`;
+  const target = await waitFor(async () => (await (await fetch(`${base}/json/list`)).json()).find(t => t.type === 'page'), 'page target');
+  A = await connect(target.webSocketDebuggerUrl);
+
   await A.load(() => A.send('Page.navigate', { url }));
   await A.ev('localStorage.clear()');
   await A.load(() => A.send('Page.reload'));
@@ -109,10 +141,11 @@ try {
   log(15, 'copy button after class rename: label, clipboard', [copyLabel, clip]);
 
   // Two tabs: stale tab B overwrites what tab A cleared.
+  // B opens on about:blank first, then navigates, so we wait for its real load event.
   await A.click('#todo-list li:nth-child(1) input');
-  const created = await (await fetch(`${base}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' })).json();
-  const B = await connect(created.webSocketDebuggerUrl);
-  await sleep(500);
+  const created = await (await fetch(`${base}/json/new?about:blank`, { method: 'PUT' })).json();
+  B = await connect(created.webSocketDebuggerUrl);
+  await B.load(() => B.send('Page.navigate', { url }));
   log(16, 'tab B opened (A done, B not done)', await B.state());
   await A.click('#clear-done-btn');
   log(17, 'tab A clears completed', await A.state());
@@ -121,7 +154,10 @@ try {
   await A.load(() => A.send('Page.reload'));
   log(19, 'tab A after reload', await A.state());
   log(20, 'console errors A / B', [A.errors, B.errors]);
-  B.ws.close();
+} catch (e) {
+  console.error(`VERIFY RUN FAILED: ${e.message}`);
+  process.exitCode = 1;
 } finally {
-  A.ws.close(); chrome.kill();
+  for (const p of [A, B]) p?.ws.close();
+  chrome.kill();
 }

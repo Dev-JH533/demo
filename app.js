@@ -51,6 +51,8 @@ clearDoneBtn.addEventListener('click', () => {
   todos = todos.filter(t => !t.done);
   save();
   render();
+  // 지우고 나면 이 버튼이 비활성이 되어 focus가 사라지므로, 키보드 사용자를 위해 입력창으로 옮긴다.
+  input.focus();
 });
 
 const copyBtn = document.getElementById('copy-btn');
@@ -91,6 +93,13 @@ form.addEventListener('submit', e => {
   todos.push({ id: Date.now(), text: value, done: false });
   input.value = '';
   save();
+  render();
+});
+
+// 다른 탭에서 저장하면 이 탭의 todos를 갱신해서, 오래된 목록으로 덮어쓰지 않게 한다.
+window.addEventListener('storage', e => {
+  if (e.key !== 'todos' && e.key !== null) return;
+  todos = JSON.parse(localStorage.getItem('todos') || '[]');
   render();
 });
 
